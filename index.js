@@ -3,6 +3,8 @@
  * 
  * Preserves rendered iframes when translation extensions replace message DOM content.
  * Instead of re-rendering, it saves and restores the existing iframes instantly.
+ * 
+ * v2.0: Improved matching logic for translation extensions that change code block content
  */
 
 (function () {
@@ -21,7 +23,7 @@
         return ['html>', '<head>', '<body'].some(function(tag) { return content.includes(tag); });
     }
 
-    // Storage for preserved iframes: messageId -> array of {codeHash, wrapperDiv}
+    // Storage for preserved iframes: messageId -> array of {codeHash, index, wrapperDiv, originalContent}
     var preservedIframes = {};
 
     function hashCode(str) {
@@ -34,28 +36,44 @@
         return hash.toString();
     }
 
+    /**
+     * Extract structural hash from code - ignores translatable text content
+     * Focuses on HTML structure (tags, attributes) rather than text content
+     */
+    function getStructuralHash(content) {
+        // Remove text between tags, keep only structure
+        var structural = content.replace(/>([^<]+)</g, '><');
+        // Normalize whitespace
+        structural = structural.replace(/\s+/g, ' ').trim();
+        return hashCode(structural);
+    }
+
     function preserveIframes(mesTextEl, messageId) {
         var wrappers = mesTextEl.querySelectorAll('div.TH-render');
         if (wrappers.length === 0) return;
 
         preservedIframes[messageId] = [];
 
-        wrappers.forEach(function(wrapper) {
+        wrappers.forEach(function(wrapper, index) {
             var iframe = wrapper.querySelector('iframe');
             var pre = wrapper.querySelector('pre');
             
             if (iframe && pre) {
                 var codeContent = pre.textContent || '';
                 var codeHash = hashCode(codeContent);
+                var structuralHash = getStructuralHash(codeContent);
                 
-                // Detach the wrapper from DOM but keep it in memory
+                // Clone the wrapper to preserve iframe state
                 var clonedWrapper = wrapper.cloneNode(true);
                 preservedIframes[messageId].push({
                     codeHash: codeHash,
+                    structuralHash: structuralHash,
+                    index: index,
                     wrapper: clonedWrapper,
-                    originalWrapper: wrapper
+                    originalWrapper: wrapper,
+                    isFrontend: isFrontend(codeContent)
                 });
-                log('Preserved iframe for message', messageId, 'hash:', codeHash);
+                log('Preserved iframe for message', messageId, 'index:', index, 'hash:', codeHash, 'structural:', structuralHash);
             }
         });
     }
@@ -67,53 +85,98 @@
 
         var pres = mesTextEl.querySelectorAll('pre');
         var restored = false;
+        var usedPreservedIndices = new Set();
 
-        pres.forEach(function(pre) {
+        // First pass: Try exact hash matching
+        pres.forEach(function(pre, preIndex) {
             var content = pre.textContent || '';
             if (!isFrontend(content)) return;
 
-            // Check if already wrapped
+            // Check if already wrapped with working iframe
             var parent = pre.parentElement;
             if (parent && parent.classList.contains('TH-render') && parent.querySelector('iframe')) {
                 return;
             }
 
             var codeHash = hashCode(content);
+            var structuralHash = getStructuralHash(content);
 
-            // Find matching preserved iframe
+            // Try exact hash match first
             for (var i = 0; i < preservedIframes[messageId].length; i++) {
+                if (usedPreservedIndices.has(i)) continue;
+                
                 var preserved = preservedIframes[messageId][i];
                 if (preserved.codeHash === codeHash) {
-                    log('Restoring iframe for message', messageId, 'hash:', codeHash);
+                    log('Exact hash match for message', messageId, 'index:', i);
+                    restoreIframeToPreElement(pre, preserved, parent);
+                    usedPreservedIndices.add(i);
+                    restored = true;
+                    return;
+                }
+            }
 
-                    // Create wrapper if needed
-                    if (!parent || !parent.classList.contains('TH-render')) {
-                        var newWrapper = document.createElement('div');
-                        newWrapper.className = 'TH-render';
-                        pre.parentNode.insertBefore(newWrapper, pre);
-                        newWrapper.appendChild(pre);
-                        parent = newWrapper;
-                    }
+            // Try structural hash match (for translated content)
+            for (var i = 0; i < preservedIframes[messageId].length; i++) {
+                if (usedPreservedIndices.has(i)) continue;
+                
+                var preserved = preservedIframes[messageId][i];
+                if (preserved.structuralHash === structuralHash && preserved.isFrontend) {
+                    log('Structural hash match for message', messageId, 'index:', i);
+                    restoreIframeToPreElement(pre, preserved, parent);
+                    usedPreservedIndices.add(i);
+                    restored = true;
+                    return;
+                }
+            }
+        });
 
-                    // Copy iframe from preserved wrapper
-                    var preservedIframe = preserved.wrapper.querySelector('iframe');
-                    if (preservedIframe) {
-                        var existingIframe = parent.querySelector('iframe');
-                        if (existingIframe) {
-                            existingIframe.remove();
-                        }
-                        parent.appendChild(preservedIframe.cloneNode(true));
-                        
-                        // Hide the pre element like the original renderer does
-                        pre.classList.add('hidden!');
-                        
-                        // Handle collapse button if exists
-                        var collapseBtn = parent.querySelector('.TH-collapse-code-block-button');
-                        if (collapseBtn) {
-                            collapseBtn.classList.add('hidden!');
-                        }
-                    }
+        // Second pass: Index-based fallback for remaining unmatched frontend pre elements
+        var frontendPreIndex = 0;
+        pres.forEach(function(pre) {
+            var content = pre.textContent || '';
+            if (!isFrontend(content)) return;
 
+            var parent = pre.parentElement;
+            if (parent && parent.classList.contains('TH-render') && parent.querySelector('iframe')) {
+                frontendPreIndex++;
+                return;
+            }
+
+            // Find preserved iframe by index among unused ones
+            for (var i = 0; i < preservedIframes[messageId].length; i++) {
+                if (usedPreservedIndices.has(i)) continue;
+                
+                var preserved = preservedIframes[messageId][i];
+                if (preserved.isFrontend && preserved.index === frontendPreIndex) {
+                    log('Index-based match for message', messageId, 'preserved index:', i, 'pre index:', frontendPreIndex);
+                    restoreIframeToPreElement(pre, preserved, parent);
+                    usedPreservedIndices.add(i);
+                    restored = true;
+                    break;
+                }
+            }
+            frontendPreIndex++;
+        });
+
+        // Third pass: Any remaining frontend iframe to any unmatched frontend pre (last resort)
+        pres.forEach(function(pre) {
+            var content = pre.textContent || '';
+            if (!isFrontend(content)) return;
+
+            var parent = pre.parentElement;
+            if (parent && parent.classList.contains('TH-render') && parent.querySelector('iframe')) {
+                return;
+            }
+
+            // Find any unused preserved frontend iframe
+            for (var i = 0; i < preservedIframes[messageId].length; i++) {
+                if (usedPreservedIndices.has(i)) continue;
+                
+                var preserved = preservedIframes[messageId][i];
+                if (preserved.isFrontend) {
+                    log('Fallback match for message', messageId, 'using preserved index:', i);
+                    restoreIframeToPreElement(pre, preserved, parent);
+                    usedPreservedIndices.add(i);
                     restored = true;
                     break;
                 }
@@ -126,6 +189,36 @@
         }
 
         return restored;
+    }
+
+    function restoreIframeToPreElement(pre, preserved, parent) {
+        // Create wrapper if needed
+        if (!parent || !parent.classList.contains('TH-render')) {
+            var newWrapper = document.createElement('div');
+            newWrapper.className = 'TH-render';
+            pre.parentNode.insertBefore(newWrapper, pre);
+            newWrapper.appendChild(pre);
+            parent = newWrapper;
+        }
+
+        // Copy iframe from preserved wrapper
+        var preservedIframe = preserved.wrapper.querySelector('iframe');
+        if (preservedIframe) {
+            var existingIframe = parent.querySelector('iframe');
+            if (existingIframe) {
+                existingIframe.remove();
+            }
+            parent.appendChild(preservedIframe.cloneNode(true));
+            
+            // Hide the pre element like the original renderer does
+            pre.classList.add('hidden!');
+            
+            // Handle collapse button if exists
+            var collapseBtn = parent.querySelector('.TH-collapse-code-block-button');
+            if (collapseBtn) {
+                collapseBtn.classList.add('hidden!');
+            }
+        }
     }
 
     function setupObservers() {
