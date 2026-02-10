@@ -1,0 +1,12 @@
+{
+  "display_name": "CodeBlock Render Fixer",
+  "loading_order": 101,
+  "requires": [],
+  "optional": [],
+  "js": "index.js",
+  "css": "",
+  "author": "User",
+  "version": "1.0.0",
+  "homePage": "https://github.com/temporary0723/CodeBlock-Render-Fixer-ForMe",
+  "auto_update": false
+}
